@@ -403,6 +403,37 @@ enum FunASREndpoint {
     }
 }
 
+enum QwenOutboundItem: Equatable {
+    case audio(Data)
+    case finish
+}
+
+struct QwenOutboundQueue {
+    private var items: [QwenOutboundItem] = []
+    private var finishEnqueued = false
+
+    mutating func enqueueAudio(_ audio: Data) {
+        guard !audio.isEmpty, !finishEnqueued else { return }
+        items.append(.audio(audio))
+    }
+
+    mutating func enqueueFinish() {
+        guard !finishEnqueued else { return }
+        finishEnqueued = true
+        items.append(.finish)
+    }
+
+    mutating func popFirst() -> QwenOutboundItem? {
+        guard !items.isEmpty else { return nil }
+        return items.removeFirst()
+    }
+
+    mutating func removeAll() {
+        items.removeAll(keepingCapacity: true)
+        finishEnqueued = false
+    }
+}
+
 @MainActor
 final class QwenRealtimeClient {
     nonisolated static let serviceConfiguration = ModelServiceConfiguration.bailianRealtime
@@ -422,6 +453,9 @@ final class QwenRealtimeClient {
     private var webSocket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var pendingAudio: [Data] = []
+    private var outboundQueue = QwenOutboundQueue()
+    private var outboundDrainTask: Task<Void, Never>?
+    private var connectionGeneration: UInt64 = 0
     private var sessionReady = false
     private var finishRequested = false
     private var finalText = ""
@@ -478,6 +512,7 @@ final class QwenRealtimeClient {
         let webSocket = URLSession.shared.webSocketTask(with: request)
         self.webSocket = webSocket
         pendingAudio.removeAll(keepingCapacity: true)
+        outboundQueue.removeAll()
         sessionReady = false
         finishRequested = false
         finalText = ""
@@ -513,17 +548,8 @@ final class QwenRealtimeClient {
             return
         }
 
-        Task { [weak self] in
-            do {
-                if self?.usesFunASR == true {
-                    try await self?.sendFunAudio(data)
-                } else {
-                    try await self?.sendAudio(data)
-                }
-            } catch {
-                self?.fail(error)
-            }
-        }
+        outboundQueue.enqueueAudio(data)
+        startDrainingOutboundQueue()
     }
 
     func finish() {
@@ -538,23 +564,16 @@ final class QwenRealtimeClient {
         }
 
         finishRequested = true
-
-        Task { [weak self] in
-            do {
-                if self?.usesFunASR == true {
-                    try await self?.finishFunTask()
-                } else {
-                    try await self?.commitAndCreateResponse()
-                }
-            } catch {
-                self?.fail(error)
-            }
-        }
+        outboundQueue.enqueueFinish()
+        startDrainingOutboundQueue()
     }
 
     func disconnect() {
+        connectionGeneration &+= 1
         receiveTask?.cancel()
         receiveTask = nil
+        outboundDrainTask?.cancel()
+        outboundDrainTask = nil
         funKeepAliveTask?.cancel()
         funKeepAliveTask = nil
         realtimeKeepAliveTask?.cancel()
@@ -564,7 +583,46 @@ final class QwenRealtimeClient {
         sessionReady = false
         finishRequested = false
         pendingAudio.removeAll()
+        outboundQueue.removeAll()
         funTaskID = nil
+    }
+
+    private func startDrainingOutboundQueue() {
+        guard sessionReady, outboundDrainTask == nil else { return }
+        let generation = connectionGeneration
+        outboundDrainTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                while !Task.isCancelled,
+                      generation == self.connectionGeneration,
+                      let item = self.outboundQueue.popFirst() {
+                    switch item {
+                    case .audio(let data):
+                        if self.usesFunASR {
+                            try await self.sendFunAudio(data)
+                        } else {
+                            try await self.sendAudio(data)
+                        }
+                    case .finish:
+                        if self.usesFunASR {
+                            try await self.finishFunTask()
+                        } else {
+                            try await self.commitAndCreateResponse()
+                        }
+                    }
+                }
+                guard generation == self.connectionGeneration else { return }
+                self.outboundDrainTask = nil
+            } catch {
+                guard generation == self.connectionGeneration else { return }
+                self.outboundDrainTask = nil
+                self.fail(error)
+            }
+        }
+    }
+
+    nonisolated static func combineFunTranscript(final: String, interim: String) -> String {
+        final + interim
     }
 
     private var usesFunASR: Bool { modelID == "fun-asr-realtime" }
@@ -682,11 +740,12 @@ final class QwenRealtimeClient {
             let queuedAudio = pendingAudio
             pendingAudio.removeAll(keepingCapacity: true)
             for chunk in queuedAudio {
-                try await sendAudio(chunk)
+                outboundQueue.enqueueAudio(chunk)
             }
             if finishRequested {
-                try await commitAndCreateResponse()
+                outboundQueue.enqueueFinish()
             }
+            startDrainingOutboundQueue()
 
         case .inputTranscriptDelta(let delta):
             guard !delta.isEmpty else { return }
@@ -741,10 +800,11 @@ final class QwenRealtimeClient {
             onSessionReady?()
             let queuedAudio = pendingAudio
             pendingAudio.removeAll(keepingCapacity: true)
-            for chunk in queuedAudio { try await sendFunAudio(chunk) }
+            for chunk in queuedAudio { outboundQueue.enqueueAudio(chunk) }
             if finishRequested {
-                try await finishFunTask()
+                outboundQueue.enqueueFinish()
             }
+            startDrainingOutboundQueue()
         case "result-generated":
             let payload = object["payload"] as? [String: Any]
             let output = payload?["output"] as? [String: Any]
@@ -760,7 +820,10 @@ final class QwenRealtimeClient {
             }
             onInputTranscript?(funFinalTranscript + funInterimTranscript)
         case "task-finished":
-            let completed = funFinalTranscript.isEmpty ? funInterimTranscript : funFinalTranscript
+            let completed = Self.combineFunTranscript(
+                final: funFinalTranscript,
+                interim: funInterimTranscript
+            )
             if !completed.isEmpty { onFinalText?(completed) }
             disconnect()
         case "task-failed":
@@ -776,15 +839,11 @@ final class QwenRealtimeClient {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard !Task.isCancelled, let self, self.usesFunASR, self.sessionReady, !self.finishRequested else { return }
-                do {
-                    // AudioCapture intentionally filters silence locally. Feed a
-                    // small silent PCM frame here so Fun-ASR's heartbeat can keep
-                    // a paused, still-open dictation session alive.
-                    try await self.sendFunAudio(Data(repeating: 0, count: 3_200))
-                } catch {
-                    self.fail(error)
-                    return
-                }
+                // AudioCapture intentionally filters silence locally. Feed a
+                // small silent PCM frame here so Fun-ASR's heartbeat can keep
+                // a paused, still-open dictation session alive.
+                self.outboundQueue.enqueueAudio(Data(repeating: 0, count: 3_200))
+                self.startDrainingOutboundQueue()
             }
         }
     }
@@ -798,16 +857,12 @@ final class QwenRealtimeClient {
                 guard !Task.isCancelled, let self else { return }
                 guard self.sessionReady, !self.finishRequested, !self.usesFunASR else { return }
                 guard RealtimeKeepAlivePolicy.shouldSend(lastAudioAt: self.lastAudioSentAt) else { continue }
-                do {
-                    try await self.sendAudio(Data(
-                        repeating: 0,
-                        count: RealtimeKeepAlivePolicy.silentPCM16ByteCount
-                    ))
-                    self.onProtocolDiagnostic?("Realtime 静音保活帧已发送")
-                } catch {
-                    self.fail(error)
-                    return
-                }
+                self.outboundQueue.enqueueAudio(Data(
+                    repeating: 0,
+                    count: RealtimeKeepAlivePolicy.silentPCM16ByteCount
+                ))
+                self.startDrainingOutboundQueue()
+                self.onProtocolDiagnostic?("Realtime 静音保活帧已发送")
             }
         }
     }

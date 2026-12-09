@@ -920,55 +920,66 @@ private struct AkangBrandMark: View {
     }
 }
 
+enum LiveTranscriptScrollLayout {
+    static let cursorReservation: CGFloat = 12
+
+    /// Returns a non-positive horizontal offset that keeps the trailing edge
+    /// of recognized text pinned to the visible viewport as speech grows.
+    static func trailingOffset(textWidth: CGFloat, containerWidth: CGFloat) -> CGFloat {
+        let availableWidth = max(0, containerWidth - cursorReservation)
+        guard textWidth > availableWidth else { return 0 }
+        return availableWidth - textWidth
+    }
+}
+
 private struct RecognizedTextMarquee: View {
     let text: String
 
     var body: some View {
         GeometryReader { proxy in
-            let displayText = text.isEmpty ? "正在捕捉你的语音…" : text
+            let normalized = text
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+            let displayText = normalized.isEmpty ? "正在捕捉你的语音…" : normalized
             let font = NSFont.systemFont(ofSize: 12, weight: .medium)
             let textWidth = (displayText as NSString).size(withAttributes: [.font: font]).width
-            let travel = max(0, textWidth - proxy.size.width + 24)
+            let offset = LiveTranscriptScrollLayout.trailingOffset(
+                textWidth: textWidth,
+                containerWidth: proxy.size.width
+            )
+            let isOverflowing = offset < 0
 
-            TimelineView(.animation(minimumInterval: 1 / 30)) { context in
-                let progress = marqueeProgress(at: context.date, travel: travel)
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.caption2)
-                        .rotationEffect(.degrees(progress * 360))
-                    Text(displayText)
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .foregroundStyle(text.isEmpty ? .secondary : .primary)
-                .offset(x: travel > 0 ? -travel * progress : 0)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 4) {
+                Text(displayText)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Rectangle()
+                    .fill(AkangVoiceInputTheme.accent)
+                    .frame(width: 1.5, height: 12)
+                    .opacity(normalized.isEmpty ? 0.35 : 0.9)
             }
+            .foregroundStyle(normalized.isEmpty ? .secondary : .primary)
+            .offset(x: offset)
+            .animation(.easeOut(duration: 0.16), value: offset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .clipped()
             .mask {
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black, location: 0.07),
-                        .init(color: .black, location: 0.90),
-                        .init(color: .clear, location: 1)
-                    ],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
+                if isOverflowing {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: .black, location: 0.08),
+                            .init(color: .black, location: 1)
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                } else {
+                    Color.black
+                }
             }
         }
-    }
-
-    private func marqueeProgress(at date: Date, travel: CGFloat) -> CGFloat {
-        guard travel > 0 else { return 0 }
-        let cycle = max(2.3, Double(travel) / 78 + 1.2)
-        let phase = date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: cycle) / cycle
-        // Leave a short pause at each end, then move smoothly in both directions.
-        if phase < 0.14 { return 0 }
-        if phase > 0.86 { return 1 }
-        let movingPhase = (phase - 0.14) / 0.72
-        return 0.5 - 0.5 * cos(movingPhase * .pi)
     }
 }
 

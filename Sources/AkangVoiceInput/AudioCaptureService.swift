@@ -58,6 +58,9 @@ enum AudioCapturePolicy {
     static let outboundPCM16ByteCount = 3_200
     static let waveformUpdatesPerSecond: TimeInterval = 20
     static let noiseNoticeMinimumInterval: TimeInterval = 1.5
+    /// Short tail window kept open after the user triggers stop so trailing
+    /// syllables still inside CoreAudio / microphone buffers are not clipped.
+    static let stopTailDrainDuration: TimeInterval = 0.25
 
     static func hasEnoughAudio(byteCount: Int) -> Bool {
         byteCount >= minimumPCM16ByteCount
@@ -158,6 +161,7 @@ private final class AudioTapProcessor: @unchecked Sendable {
     private var voiceGate = AdaptiveVoiceGate()
     private var pendingPCM = Data()
     private var candidatePCM = Data()
+    private var queuedPCMDeliveries: [Data] = []
     private var lastWaveformDelivery: TimeInterval = 0
     private var lastNoiseDelivery: TimeInterval = 0
 
@@ -217,7 +221,7 @@ private final class AudioTapProcessor: @unchecked Sendable {
         let normalizedLevel = min(1, max(0, (20 * log10(max(rms, 0.000_01)) + 55) / 55))
         let now = ProcessInfo.processInfo.systemUptime
 
-        let delivery = lock.withLock { () -> (pcm: Data?, level: Float?, noiseDetected: Bool) in
+        let delivery = lock.withLock { () -> (hasQueuedPCM: Bool, level: Float?, noiseDetected: Bool) in
             let disposition = voiceGate.classify(
                 rms: rms,
                 peak: peak,
@@ -227,7 +231,6 @@ private final class AudioTapProcessor: @unchecked Sendable {
             let containsSpeech = disposition == .speechCandidate
                 || disposition == .confirmedSpeech
                 || disposition == .speechTail
-            var outboundPCM: Data?
             var noiseDetected = false
             switch disposition {
             case .confirmedSpeech:
@@ -252,9 +255,11 @@ private final class AudioTapProcessor: @unchecked Sendable {
             case .quiet:
                 candidatePCM.removeAll(keepingCapacity: true)
             }
+            var hasQueuedPCM = false
             if pendingPCM.count >= AudioCapturePolicy.outboundPCM16ByteCount {
-                outboundPCM = pendingPCM
+                queuedPCMDeliveries.append(pendingPCM)
                 pendingPCM.removeAll(keepingCapacity: true)
+                hasQueuedPCM = true
             }
 
             let minimumInterval = 1 / AudioCapturePolicy.waveformUpdatesPerSecond
@@ -265,27 +270,48 @@ private final class AudioTapProcessor: @unchecked Sendable {
             } else {
                 waveformLevel = nil
             }
-            return (outboundPCM, waveformLevel, noiseDetected)
+            return (hasQueuedPCM, waveformLevel, noiseDetected)
         }
 
-        guard delivery.pcm != nil || delivery.level != nil || delivery.noiseDetected else { return }
+        guard delivery.hasQueuedPCM || delivery.level != nil || delivery.noiseDetected else { return }
         Task { @MainActor [weak owner, delivery] in
-            owner?.accept(
-                pcm: delivery.pcm,
+            owner?.deliverFromTap(
+                drainQueuedPCM: delivery.hasQueuedPCM,
                 normalizedLevel: delivery.level,
                 detectedNoise: delivery.noiseDetected
             )
         }
     }
 
-    func drainPendingPCM() -> Data {
+    func takeQueuedPCMDeliveries() -> [Data] {
         lock.withLock {
-            defer {
-                pendingPCM.removeAll(keepingCapacity: true)
-                candidatePCM.removeAll(keepingCapacity: true)
-                voiceGate.reset()
+            guard !queuedPCMDeliveries.isEmpty else { return [] }
+            let deliveries = queuedPCMDeliveries
+            queuedPCMDeliveries.removeAll(keepingCapacity: true)
+            return deliveries
+        }
+    }
+
+    /// Synchronously drains every audio byte captured so far—including frames
+    /// queued for MainActor delivery, partial pending PCM, and any in-progress
+    /// speech candidate—so stopping right after the last word drops nothing.
+    func drainAllRemainingPCM() -> Data {
+        lock.withLock {
+            var remaining = Data()
+            for chunk in queuedPCMDeliveries {
+                remaining.append(chunk)
             }
-            return pendingPCM
+            queuedPCMDeliveries.removeAll(keepingCapacity: true)
+            if !pendingPCM.isEmpty {
+                remaining.append(pendingPCM)
+                pendingPCM.removeAll(keepingCapacity: true)
+            }
+            if !candidatePCM.isEmpty {
+                remaining.append(candidatePCM)
+                candidatePCM.removeAll(keepingCapacity: true)
+            }
+            voiceGate.reset()
+            return remaining
         }
     }
 }
@@ -424,16 +450,32 @@ final class AudioCaptureService {
             engine.inputNode.removeTap(onBus: 0)
             tapInstalled = false
         }
-        if let pendingPCM = tapProcessor?.drainPendingPCM(), !pendingPCM.isEmpty {
-            accept(pcm: pendingPCM, normalizedLevel: nil, detectedNoise: false)
-        }
         if engine.isRunning {
             engine.stop()
+        }
+        if let remainingPCM = tapProcessor?.drainAllRemainingPCM(), !remainingPCM.isEmpty {
+            accept(pcm: remainingPCM, normalizedLevel: nil, detectedNoise: false)
         }
         tapProcessor = nil
         isRecording = false
         level = 0
         startedAt = nil
+    }
+
+    fileprivate func deliverFromTap(
+        drainQueuedPCM: Bool,
+        normalizedLevel: Float?,
+        detectedNoise: Bool
+    ) {
+        guard isRecording else { return }
+        if drainQueuedPCM, let chunks = tapProcessor?.takeQueuedPCMDeliveries() {
+            for chunk in chunks {
+                accept(pcm: chunk, normalizedLevel: nil, detectedNoise: false)
+            }
+        }
+        if normalizedLevel != nil || detectedNoise {
+            accept(pcm: nil, normalizedLevel: normalizedLevel, detectedNoise: detectedNoise)
+        }
     }
 
     fileprivate func accept(pcm: Data?, normalizedLevel: Float?, detectedNoise: Bool) {

@@ -1166,4 +1166,49 @@ final class AkangVoiceInputTests: XCTestCase {
         XCTAssertTrue(report.contains("文字 18 字"))
         XCTAssertFalse(report.contains("测试语音输入正文"))
     }
+
+    func testLiveTranscriptScrollLayoutPinsTrailingEdgeWhenOverflowing() {
+        XCTAssertEqual(
+            LiveTranscriptScrollLayout.trailingOffset(textWidth: 120, containerWidth: 400),
+            0
+        )
+        let expected = (400 - LiveTranscriptScrollLayout.cursorReservation) - 680
+        XCTAssertEqual(
+            LiveTranscriptScrollLayout.trailingOffset(textWidth: 680, containerWidth: 400),
+            expected
+        )
+    }
+
+    func testQwenOutboundQueuePreservesAudioOrderBeforeFinish() {
+        var queue = QwenOutboundQueue()
+        let first = Data([1, 2, 3])
+        let second = Data([4, 5, 6])
+        let late = Data([7, 8, 9])
+
+        queue.enqueueAudio(first)
+        queue.enqueueAudio(second)
+        queue.enqueueFinish()
+        queue.enqueueAudio(late)
+        queue.enqueueFinish()
+
+        XCTAssertEqual(queue.popFirst(), .audio(first))
+        XCTAssertEqual(queue.popFirst(), .audio(second))
+        XCTAssertEqual(queue.popFirst(), .finish)
+        XCTAssertNil(queue.popFirst())
+    }
+
+    func testCombineFunTranscriptPreservesTrailingInterimSentence() {
+        XCTAssertEqual(
+            QwenRealtimeClient.combineFunTranscript(final: "第一句说完了。", interim: "这是最后一句"),
+            "第一句说完了。这是最后一句"
+        )
+        XCTAssertEqual(
+            QwenRealtimeClient.combineFunTranscript(final: "", interim: "只有一句"),
+            "只有一句"
+        )
+    }
+
+    func testAudioCapturePolicyIncludesStopTailDrainWindow() {
+        XCTAssertGreaterThanOrEqual(AudioCapturePolicy.stopTailDrainDuration, 0.15)
+    }
 }

@@ -359,6 +359,8 @@ final class AppState: ObservableObject {
     private var lastRecordingDuration: TimeInterval = 0
     private var responseTimeoutTask: Task<Void, Never>?
     private var liveTranscriptDelayTask: Task<Void, Never>?
+    private var tailDrainTask: Task<Void, Never>?
+    private var isDrainingTailAudio = false
     private var connectionTestTimeoutTask: Task<Void, Never>?
     private var testingConnection = false
     private var testingProvider: ConnectionTestProvider?
@@ -749,27 +751,40 @@ final class AppState: ObservableObject {
         guard case .listening(let startedAt) = voiceSessionState else { return }
         liveTranscriptDelayTask?.cancel()
         liveTranscriptDelayTask = nil
+        tailDrainTask?.cancel()
+        tailDrainTask = nil
         let duration = Date().timeIntervalSince(startedAt)
         lastRecordingDuration = duration
-        audioCapture.stop()
         voiceSessionState = .finishing
-        // stop() drains the final partial PCM batch before this guard runs.
-        let capturedByteCount = audioCapture.capturedByteCount
-        guard AudioCapturePolicy.hasEnoughAudio(byteCount: capturedByteCount) else {
-            recordDiagnostic("录音", "未检测到足够的有效人声，已在本地清空本次输出")
-            handleRealtimeError(AudioCaptureError.noValidSpeech)
-            return
-        }
+        isDrainingTailAudio = true
         processingStartedAt = .now
         floatingPanel.show(state: .processing)
         lastRecordingSummary = String(format: "录音 %.1f 秒，正在等待最终文字", duration)
-        finishActiveClient()
-        recordDiagnostic("录音", String(format: "停止采集，录音时长 %.2f 秒，等待最终文字", duration))
-        responseTimeoutTask?.cancel()
-        responseTimeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 30_000_000_000)
+
+        tailDrainTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64(AudioCapturePolicy.stopTailDrainDuration * 1_000_000_000)
+            )
             guard !Task.isCancelled, let self, self.voiceSessionState == .finishing else { return }
-            self.handleRealtimeError(QwenRealtimeError.server("等待最终文字超时，请重试"))
+            self.tailDrainTask = nil
+            // stop() synchronously drains queued MainActor PCM, pendingPCM, and
+            // candidatePCM while isDrainingTailAudio is still true.
+            self.audioCapture.stop()
+            self.isDrainingTailAudio = false
+            let capturedByteCount = self.audioCapture.capturedByteCount
+            guard AudioCapturePolicy.hasEnoughAudio(byteCount: capturedByteCount) else {
+                self.recordDiagnostic("录音", "未检测到足够的有效人声，已在本地清空本次输出")
+                self.handleRealtimeError(AudioCaptureError.noValidSpeech)
+                return
+            }
+            self.finishActiveClient()
+            self.recordDiagnostic("录音", String(format: "停止采集，录音时长 %.2f 秒，等待最终文字", duration))
+            self.responseTimeoutTask?.cancel()
+            self.responseTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                guard !Task.isCancelled, let self, self.voiceSessionState == .finishing else { return }
+                self.handleRealtimeError(QwenRealtimeError.server("等待最终文字超时，请重试"))
+            }
         }
     }
 
@@ -779,6 +794,9 @@ final class AppState: ObservableObject {
         // Move to idle before stopping capture. AudioCaptureService.stop() drains
         // a final local PCM batch, and the idle guard ensures it is discarded.
         voiceSessionState = .idle
+        isDrainingTailAudio = false
+        tailDrainTask?.cancel()
+        tailDrainTask = nil
         liveTranscriptDelayTask?.cancel()
         liveTranscriptDelayTask = nil
         responseTimeoutTask?.cancel()
@@ -973,7 +991,7 @@ final class AppState: ObservableObject {
     }
 
     private func appendAudioToActiveClient(_ data: Data) {
-        guard voiceSessionState.isListening else { return }
+        guard voiceSessionState.isListening || isDrainingTailAudio else { return }
         if activeVoiceModelID == DoubaoRealtimeClient.modelID {
             doubaoRealtimeClient.appendAudio(data)
         } else {
@@ -1771,6 +1789,9 @@ final class AppState: ObservableObject {
         }
         liveTranscriptDelayTask?.cancel()
         liveTranscriptDelayTask = nil
+        tailDrainTask?.cancel()
+        tailDrainTask = nil
+        isDrainingTailAudio = false
         AccessibilityTextInserter.clearTrackedElement()
         audioCapture.stop()
         responseTimeoutTask?.cancel()
